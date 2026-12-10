@@ -1,28 +1,50 @@
-# HUB 1 - Seguidor de linha + deteccao de verde (sensor D)
-# Ao ver verde: mostra "V" na propria tela e envia SINAL_VERDE ao Hub 2.
+# HUB 1 - Seguidor de linha + pegar objeto
+# Sequencia: ve verde + objeto perto -> para -> manda SINAL_VERDE
+#   Hub 2 desce e abre a garra -> responde GARRA_ABERTA
+#   Hub 1 anda ate o objeto -> manda FECHAR
+#   Hub 2 fecha e sobe a garra -> responde OBJETO
+#   Hub 1 volta a seguir a linha
 from hub import port, light_matrix, light
 import runloop
 import motor_pair
 import color_sensor
 import color
+import distance_sensor
 
 from spikecomm import Peripheral
 
+# =========================
 # CONFIGURACAO
+# =========================
 motor_force = -300
 kp = 1.6
 ki = 0.01
 kd = 0.1
-direcao = 1  # mude para -1 se precisar inverter o sentido da curva
+
+# --- Deteccao de verde ---
+LIMITE_REFLEXAO_VERDE = 10   # reflexao minima (0-100) para aceitar o verde
+CONFIRMACOES_VERDE = 3       # leituras seguidas de verde (3 x 20ms = 60ms)
+
+# --- Objeto ---
+DISTANCIA_DETECTAR_MM = 250     # no verde, so inicia se houver objeto a menos que isso
+DISTANCIA_PEGAR_MM = 40         # anda ate ficar a esta distancia do objeto (4 cm)
+APROXIMACAO_VELOCIDADE = -200   # velocidade de aproximacao (negativo = frente)
+APROXIMACAO_TIMEOUT_MS = 5000   # desiste de se aproximar depois deste tempo
+DISTANCIA_PERDIDA_MM = 120      # se o sensor perder o objeto vindo de menos que isso, considera que chegou
+LEITURAS_PERDIDA = 5            # leituras seguidas sem medir (-1) para aceitar isso (5 x 20ms)
+DEBUG_APROXIMACAO = True        # imprime a distancia durante a aproximacao (para calibrar)
+ESPERA_HUB2_MS = 20000          # tempo maximo esperando cada resposta do Hub 2
 
 estado = "Seguidor_De_Linha"
 softlock = False
 erro_anterior = 0
 integral = 0
 verde_enviado = False
+contagem_verde = 0
+tem_objeto = False
 
 # MOTORES
-motor_pair.pair(motor_pair.PAIR_1, port.E, port.F)
+motor_pair.pair(motor_pair.PAIR_1, port.B, port.A)
 
 # BLUETOOTH
 bluetooth = Peripheral("HubA", verbose=True)
@@ -60,31 +82,124 @@ def pid(sensorA, sensorB):
     return correcao
 
 
+# Uma leitura: cor verde + algo perto do sensor
+def leitura_verde():
+    cor = color_sensor.color(port.C)
+    reflexao = color_sensor.reflection(port.C)
+    return cor == color.GREEN and reflexao >= LIMITE_REFLEXAO_VERDE
+
+
+# VERDE confirmado: varias leituras seguidas
+def verde_confirmado():
+    global contagem_verde
+
+    if leitura_verde():
+        contagem_verde += 1
+    else:
+        contagem_verde = 0
+
+    return contagem_verde >= CONFIRMACOES_VERDE
+
+
+# Anda reto ate chegar perto do objeto (devolve True se chegou)
+async def ir_ate_objeto():
+    tempo = 0
+    ultima_valida = None   # ultima leitura valida do sensor
+    perdidas = 0           # leituras seguidas sem medir nada (-1)
+    chegou = False
+
+    while tempo < APROXIMACAO_TIMEOUT_MS:
+        dist = distance_sensor.distance(port.D)
+
+        if DEBUG_APROXIMACAO and tempo % 200 == 0:
+            print("Aproximando | dist:", dist)
+
+        if dist != -1:
+            ultima_valida = dist
+            perdidas = 0
+
+            if dist <= DISTANCIA_PEGAR_MM:
+                chegou = True
+                break
+        else:
+            # Sensor sem leitura: se o objeto sumiu quando ja estava bem perto,
+            # ele entrou na "zona cega" do sensor, ou seja, ja chegou
+            perdidas += 1
+            if (
+                ultima_valida is not None
+                and ultima_valida <= DISTANCIA_PERDIDA_MM
+                and perdidas >= LEITURAS_PERDIDA
+            ):
+                print("Sensor perdeu o objeto de perto: considerando que chegou")
+                chegou = True
+                break
+
+        motor_pair.move(motor_pair.PAIR_1, 0, velocity=APROXIMACAO_VELOCIDADE)
+        await runloop.sleep_ms(20)
+        tempo += 20
+
+    motor_pair.stop(motor_pair.PAIR_1)
+    return chegou
+
+
+# Sequencia completa de pegar o objeto (devolve True se deu tudo certo)
+async def pegar_objeto():
+    motor_pair.stop(motor_pair.PAIR_1)
+
+    # 1) Pede ao Hub 2 para descer e abrir a garra
+    bluetooth.send("SINAL_VERDE")
+    print("SINAL_VERDE enviado, aguardando garra abrir...")
+    if bluetooth.wait_for("GARRA_ABERTA", timeout=ESPERA_HUB2_MS) is None:
+        print("Hub 2 nao abriu a garra, cancelando")
+        return False
+
+    # 2) Anda ate o objeto
+    if not await ir_ate_objeto():
+        print("Nao chegou ao objeto, cancelando")
+        return False
+
+    # 3) Pede ao Hub 2 para fechar e subir a garra
+    bluetooth.send("FECHAR")
+    print("FECHAR enviado, aguardando garra subir...")
+    if bluetooth.wait_for("OBJETO", timeout=ESPERA_HUB2_MS) is None:
+        print("Hub 2 nao confirmou, continuando mesmo assim")
+        return False
+
+    print("Objeto pego!")
+    return True
+
+
 # PROGRAMA PRINCIPAL
 async def main():
-    global softlock, verde_enviado
+    global softlock, verde_enviado, integral, erro_anterior, tem_objeto
 
     while True:
 
-        # SENSOR DE LINHA
-        sensorA = color_sensor.reflection(port.A)
-        sensorB = color_sensor.reflection(port.B)
+        # SENSORES
+        sensorA = color_sensor.reflection(port.F)
+        sensorB = color_sensor.reflection(port.E)
 
-        # SENSOR D - VERDE
-        corD = color_sensor.color(port.D)
+        dist = distance_sensor.distance(port.D)
+        objeto_perto = dist != -1 and dist < DISTANCIA_DETECTAR_MM
 
-        if corD == color.GREEN:
-            # Mostra na tela do proprio hub
+        verde = verde_confirmado()
+
+        # VERDE
+        if verde:
             light_matrix.write("V")
             light.color(light.POWER, color.GREEN)
 
-            # Envia o sinal ao Hub 2 (uma vez por deteccao)
-            if not verde_enviado:
+            # Inicia a sequencia so se houver objeto perto e a garra estiver vazia
+            if objeto_perto and not verde_enviado and not tem_objeto:
                 verde_enviado = True
-                print("VERDE DETECTADO!")
+                print("VERDE + OBJETO detectados!")
+
                 if bluetooth.is_connected:
-                    bluetooth.send("SINAL_VERDE")
-                    print("SINAL VERDE ENVIADO!")
+                    tem_objeto = await pegar_objeto()
+
+                    # Zera o PID e volta direto a seguir a linha
+                    integral = 0
+                    erro_anterior = 0
                 else:
                     print("Hub 2 nao conectado")
         else:
@@ -105,18 +220,9 @@ async def main():
 
             motor_pair.move(
                 motor_pair.PAIR_1,
-                int(round(correcao * direcao)),
+                int(round(correcao)),
                 velocity=motor_force
             )
-
-        # LINHA VERMELHA
-        if (
-            color_sensor.color(port.A) == color.RED
-            or color_sensor.color(port.B) == color.RED
-        ):
-            motor_pair.stop(motor_pair.PAIR_1)
-            print("Linha Vermelha")
-            return
 
         await runloop.sleep_ms(20)
 
