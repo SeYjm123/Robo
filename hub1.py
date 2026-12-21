@@ -1,5 +1,6 @@
-# HUB 1 - Seguidor de linha + pegar objeto
+# HUB 1 - Seguidor de linha (3 sensores) + pegar objeto
 # Botao ESQUERDO inicia (do zero) | Botao DIREITO para
+# Sensores: F (esquerda) e E (direita) = PID | C (meio) = anti-oscilacao + velocidade + verde
 # Sequencia: ve verde + objeto perto -> para -> manda SINAL_VERDE
 #   Hub 2 desce e abre a garra -> responde GARRA_ABERTA
 #   Hub 1 anda ate o objeto -> manda FECHAR
@@ -19,9 +20,28 @@ from spikecomm import Peripheral
 # CONFIGURACAO
 # =========================
 motor_force = -300
-kp = 1.4
+
+# PID dos sensores laterais (F e E)
+kp = 0.9
 ki = 0.01
-kd = 1.4
+kd = 0.4
+
+# Sensor do meio (C)
+ALVO_MEIO = 20          # CALIBRAR! reflexao do sensor C centralizado na linha preta
+ZONA_MORTA_MEIO = 8     # diferenca ate aqui e ignorada
+RANGE_MEIO = 40         # quanto acima da zona morta = totalmente fora da linha
+FATOR_VEL_MIN = 0.9     # velocidade minima = 90% de motor_force (1.0 = nao reduz)
+DEBUG_MEIO = False      # True = imprime meio, oscilacao e ganho
+
+# --- Anti-oscilacao (usa o erro lateral + o meio) ---
+# O robo conta quantas vezes o erro lateral troca de sinal (= oscilando).
+# Se esta oscilando E o meio diz que esta em cima da linha, suaviza a correcao.
+# Se o meio saiu da linha (curva), mantem a correcao total.
+ZONA_ERRO = 3           # |F - E| menor que isso nao conta como troca de lado
+DECAIMENTO_OSC = 0.97   # o contador de oscilacao diminui a cada ciclo (20ms)
+OSC_MAX = 3.0           # contador a partir do qual a suavizacao e maxima
+REDUCAO_KP_MAX = 0.6    # no maximo tira 60% do kp (ganho minimo = 40%)
+KD_EXTRA = 1.5          # no maximo soma 150% ao kd (mais amortecimento)
 
 # --- Deteccao de verde ---
 LIMITE_REFLEXAO_VERDE = 10
@@ -37,8 +57,14 @@ LEITURAS_PERDIDA = 5
 DEBUG_APROXIMACAO = True
 ESPERA_HUB2_MS = 20000
 
+# --- Objeto na frente SEM verde: para e espera ---
+# Tem que ser MENOR que a distancia lida quando o robo esta em cima do verde
+DISTANCIA_PARAR_SEM_VERDE_MM = 40
+LEITURAS_PARA_PARAR = 3     # leituras seguidas com objeto para parar (60ms)
+LEITURAS_PARA_VOLTAR = 10   # leituras seguidas sem objeto para voltar (200ms)
+
 # --- Giro de 180 graus ---
-GRAUS_GIRO_180 = 360            # CALIBRAR!
+GRAUS_GIRO_180 = 520            # CALIBRAR!
 VELOCIDADE_GIRO = 300
 GIRO_TIMEOUT_MS = 5000
 IGNORAR_VERDE_MS = 600
@@ -68,18 +94,29 @@ bluetooth.listen(receber)
 bluetooth.advertise()
 
 
-# Volta todas as variaveis ao estado de quando o programa comecou
-def resetar():
-    global softlock, erro_anterior, integral, verde_enviado, contagem_verde
-    global tem_objeto, procurando_verde, ignorar_verde
-    softlock = False
+def zerar_pid():
+    global erro_anterior, integral, oscilacao, sinal_erro
     erro_anterior = 0
     integral = 0
+    oscilacao = 0.0
+    sinal_erro = 0
+
+
+# Volta todas as variaveis ao estado de quando o programa comecou
+def resetar():
+    global softlock, verde_enviado, contagem_verde
+    global tem_objeto, procurando_verde, ignorar_verde
+    global parado_objeto, leituras_objeto, leituras_livre
+    parado_objeto = False
+    leituras_objeto = 0
+    leituras_livre = 0
+    softlock = False
     verde_enviado = False
     contagem_verde = 0
     tem_objeto = False
     procurando_verde = False
     ignorar_verde = 0
+    zerar_pid()
     mensagens.clear()
 
 
@@ -106,14 +143,84 @@ async def esperar_mensagem(esperada, timeout):
     return False
 
 
-def pid(sensorA, sensorB):
-    global erro_anterior, integral
+# Devolve True enquanto o robo deve ficar parado por causa de um objeto sem verde
+def bloqueado_por_objeto(dist):
+    global parado_objeto, leituras_objeto, leituras_livre
+
+    # Carregando o objeto, ou vendo verde (mesmo antes de confirmar): nao para
+    if tem_objeto or contagem_verde > 0:
+        parado_objeto = False
+        leituras_objeto = 0
+        return False
+
+    if dist != -1 and dist < DISTANCIA_PARAR_SEM_VERDE_MM:
+        leituras_objeto += 1
+        leituras_livre = 0
+        if leituras_objeto >= LEITURAS_PARA_PARAR:
+            parado_objeto = True
+    else:
+        leituras_livre += 1
+        leituras_objeto = 0
+        if leituras_livre >= LEITURAS_PARA_VOLTAR:
+            parado_objeto = False
+
+    return parado_objeto
+
+
+# Quanto o sensor do meio esta em cima da linha: 1 = centrado, 0 = fora
+def centrado_meio(sensorM):
+    erro_m = max(0, sensorM - ALVO_MEIO - ZONA_MORTA_MEIO)
+    return 1 - min(erro_m, RANGE_MEIO) / RANGE_MEIO
+
+
+# PID lateral com anti-oscilacao:
+#  1) conta as trocas de lado do erro (oscilacao)
+#  2) se esta oscilando e o meio esta na linha: diminui o kp e aumenta o kd
+#  3) se o meio saiu da linha (curva): ganho total, sem suavizar
+def pid(sensorA, sensorB, sensorM, usar_meio):
+    global erro_anterior, integral, oscilacao, sinal_erro
 
     erro = sensorA - sensorB
+
+    # --- mede a oscilacao ---
+    oscilacao *= DECAIMENTO_OSC
+    if erro > ZONA_ERRO:
+        novo = 1
+    elif erro < -ZONA_ERRO:
+        novo = -1
+    else:
+        novo = 0
+    if novo != 0:
+        if sinal_erro != 0 and novo != sinal_erro:
+            oscilacao += 1
+        sinal_erro = novo
+
+    # --- decide o quanto suavizar ---
+    if usar_meio:
+        osc_norm = min(oscilacao, OSC_MAX) / OSC_MAX
+        centrado = centrado_meio(sensorM)
+        suavizar = osc_norm * centrado
+    else:
+        suavizar = 0
+
+    kp_ef = kp * (1 - REDUCAO_KP_MAX * suavizar)
+    kd_ef = kd * (1 + KD_EXTRA * suavizar)
+
+    if DEBUG_MEIO:
+        print("M:", sensorM, "| osc:", round(oscilacao, 1), "| suavizar:", round(suavizar, 2))
+
     integral = max(-500, min(500, integral + erro))
-    correcao = erro * kp + ki * integral + kd * (erro - erro_anterior)
+    correcao = erro * kp_ef + ki * integral + kd_ef * (erro - erro_anterior)
     erro_anterior = erro
     return correcao
+
+
+# Velocidade menor quando o sensor do meio sai da linha
+def velocidade_meio(sensorM, usar_meio):
+    if not usar_meio:
+        return motor_force
+    reducao = 1 - centrado_meio(sensorM)
+    return int(motor_force * (1 - reducao * (1 - FATOR_VEL_MIN)))
 
 
 def verde_confirmado():
@@ -193,7 +300,7 @@ async def pegar_objeto():
 async def girar_180():
     inicio = motor.relative_position(port.B)
     tempo = 0
-    motor_pair.move(motor_pair.PAIR_1, 100, velocity=VELOCIDADE_GIRO)
+    motor_pair.move(motor_pair.PAIR_1, -100, velocity=VELOCIDADE_GIRO)
     while (
         abs(motor.relative_position(port.B) - inicio) < GRAUS_GIRO_180
         and tempo < GIRO_TIMEOUT_MS
@@ -206,12 +313,13 @@ async def girar_180():
 
 # Um ciclo completo: roda ate apertar o botao direito
 async def rodar():
-    global verde_enviado, integral, erro_anterior, tem_objeto
+    global verde_enviado, tem_objeto
     global procurando_verde, ignorar_verde, contagem_verde
 
     while not parou():
         sensorA = color_sensor.reflection(port.F)
         sensorB = color_sensor.reflection(port.E)
+        sensorM = color_sensor.reflection(port.C)
 
         dist = distance_sensor.distance(port.D)
         objeto_perto = dist != -1 and dist < DISTANCIA_DETECTAR_MM
@@ -223,8 +331,7 @@ async def rodar():
             if procurando_verde:
                 if ignorar_verde <= 0:
                     procurando_verde = False
-                    integral = 0
-                    erro_anterior = 0
+                    zerar_pid()
                     print("Verde encontrado na volta, seguindo a linha")
 
             elif objeto_perto and not verde_enviado and not tem_objeto:
@@ -240,8 +347,7 @@ async def rodar():
                         ignorar_verde = IGNORAR_VERDE_MS
                         contagem_verde = 0
 
-                    integral = 0
-                    erro_anterior = 0
+                    zerar_pid()
                 else:
                     print("Hub 2 nao conectado")
         else:
@@ -256,14 +362,16 @@ async def rodar():
         if parou():
             break
 
-        if softlock:
+        if softlock or bloqueado_por_objeto(dist):
             motor_pair.stop(motor_pair.PAIR_1)
         else:
-            correcao = max(-100, min(100, pid(sensorA, sensorB)))
+            # o meio so atua quando nao ha sinal de verde
+            usar_meio = contagem_verde == 0
+            correcao = max(-100, min(100, pid(sensorA, sensorB, sensorM, usar_meio)))
             motor_pair.move(
                 motor_pair.PAIR_1,
                 int(round(correcao)),
-                velocity=motor_force
+                velocity=velocidade_meio(sensorM, usar_meio)
             )
 
         await runloop.sleep_ms(20)
