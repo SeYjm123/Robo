@@ -1,7 +1,8 @@
 # HUB 2 - Garra
-# Ao ligar, sobe a garra e segura nessa posicao.
+# Ao ligar: sobe a garra ate o batente (sem peso) e SALVA essa posicao como TOPO (0).
 # SINAL_VERDE -> desce a garra, abre (motor A) e responde GARRA_ABERTA
-# FECHAR      -> fecha a garra, sobe a garra e responde OBJETO
+# FECHAR      -> fecha a garra, sobe ate a posicao TOPO e responde OBJETO
+# Enquanto segura o objeto, um laco corrige a altura o tempo todo para ficar no TOPO.
 from hub import port, light_matrix, light
 import runloop
 import motor
@@ -15,9 +16,21 @@ from spikecomm import Central
 # Motor que sobe/desce a garra
 GARRA_PORTA = port.E
 GARRA_VELOCIDADE = 150            # graus/s para DESCER. Positivo = descer; use -150 para inverter
-SUBIR_VELOCIDADE = 500            # graus/s para SUBIR (mais alto = mais forca)
 GARRA_TEMPO_MS = 1000             # tempo DESCENDO, em milissegundos
-SUBIR_TEMPO_MS = 1500             # tempo SUBINDO
+
+# Calibracao inicial (sobe ate o batente, sem peso)
+CALIBRAR_VELOCIDADE = 300         # graus/s subindo ate travar
+CALIBRAR_TIMEOUT_MS = 5000        # tempo maximo da calibracao
+CALIBRAR_PARADO_MS = 400          # tempo sem se mexer para considerar que chegou no batente
+CALIBRAR_MOVIMENTO_MIN = 3        # graus por leitura abaixo disso = "parado"
+
+# Subida e manutencao no topo (controle por posicao)
+TOPO = 0                          # posicao salva do topo (definida na calibracao)
+TOPO_TOLERANCIA = 8               # graus: dentro disso do topo = chegou
+SUBIR_VELOCIDADE_MAX = 500        # graus/s maxima subindo
+SUBIR_VELOCIDADE_MIN = 80         # graus/s minima (para nao travar perto do topo)
+SUBIR_GANHO = 5                   # velocidade = erro * ganho (limitada entre min e max)
+SUBIR_TIMEOUT_MS = 4000           # tempo maximo subindo ate o topo
 
 # Motor que abre/fecha a garra
 ABRIR_PORTA = port.A
@@ -44,22 +57,90 @@ def receber(msg):
 central.listen(receber)
 
 
+# Posicao atual da garra em relacao ao topo (positivo = abaixo do topo)
+def erro_topo():
+    return motor.relative_position(GARRA_PORTA) - TOPO
+
+
+# Mantem o aperto no objeto
+def apertar_objeto():
+    if segurando_objeto:
+        motor.run(ABRIR_PORTA, -FECHAR_SEGURAR_VELOCIDADE)
+
+
+# Uma correcao de altura: se estiver abaixo do topo, empurra para cima;
+# se ja estiver no topo, segura (HOLD). Chamada a cada loop.
+def corrigir_para_topo():
+    erro = erro_topo()
+
+    if erro > TOPO_TOLERANCIA:
+        vel = erro * SUBIR_GANHO
+        vel = max(SUBIR_VELOCIDADE_MIN, min(SUBIR_VELOCIDADE_MAX, vel))
+        motor.run(GARRA_PORTA, -vel)
+        return False
+
+    motor.stop(GARRA_PORTA, stop=motor.HOLD)
+    return True
+
+
+async def calibrar_topo():
+    # Sobe ate TRAVAR no batente (so no inicio, sem peso) e salva essa posicao como topo
+    global TOPO
+
+    tempo = 0
+    parado = 0
+    pos_anterior = motor.relative_position(GARRA_PORTA)
+
+    motor.run(GARRA_PORTA, -CALIBRAR_VELOCIDADE)
+
+    while tempo < CALIBRAR_TIMEOUT_MS:
+        await runloop.sleep_ms(50)
+        tempo += 50
+
+        pos = motor.relative_position(GARRA_PORTA)
+        if abs(pos - pos_anterior) < CALIBRAR_MOVIMENTO_MIN:
+            parado += 50
+        else:
+            parado = 0
+        pos_anterior = pos
+
+        if parado >= CALIBRAR_PARADO_MS and tempo >= 500:
+            break
+
+    motor.stop(GARRA_PORTA, stop=motor.HOLD)
+    motor.reset_relative_position(GARRA_PORTA, 0)
+    TOPO = 0
+    print("Topo calibrado em", TOPO, "| tempo:", tempo, "ms")
+
+
 async def descer_garra():
     motor.run(GARRA_PORTA, GARRA_VELOCIDADE)
     await runloop.sleep_ms(GARRA_TEMPO_MS)
     motor.stop(GARRA_PORTA)
+    print("Garra desceu | pos:", motor.relative_position(GARRA_PORTA))
 
 
 async def subir_garra():
-    # Sobe com forca por um tempo, depois para e segura (HOLD)
+    # Sobe ate a posicao TOPO salva (nao ate "parar de se mexer")
     tempo = 0
-    while tempo < SUBIR_TEMPO_MS:
-        motor.run(GARRA_PORTA, -SUBIR_VELOCIDADE)
-        if segurando_objeto:
-            motor.run(ABRIR_PORTA, -FECHAR_SEGURAR_VELOCIDADE)
+    chegou = False
+
+    while tempo < SUBIR_TIMEOUT_MS:
+        apertar_objeto()
+        if corrigir_para_topo():
+            chegou = True
+            break
         await runloop.sleep_ms(50)
         tempo += 50
-    motor.stop(GARRA_PORTA, stop=motor.HOLD)
+
+    print(
+        "Garra subiu | pos:", motor.relative_position(GARRA_PORTA),
+        "| topo:", TOPO,
+        "| chegou:", chegou,
+        "| tempo:", tempo, "ms"
+    )
+    if not chegou:
+        print("AVISO: garra nao chegou ao topo (sem forca? objeto pesado?)")
 
 
 async def abrir_garra():
@@ -95,7 +176,7 @@ async def pegar_objeto():
         await subir_garra()
         return
 
-    # 3) Fecha, sobe e avisa que acabou
+    # 3) Fecha, sobe ate o topo salvo e avisa que acabou
     await fechar_garra()
     segurando_objeto = True
     await subir_garra()
@@ -110,7 +191,9 @@ async def main():
     global sinal_recebido
 
     light_matrix.write("...")
-    await subir_garra()
+
+    # Sobe ate o batente e salva essa posicao como topo
+    await calibrar_topo()
 
     # Tenta conectar ate conseguir (Hub 1 precisa estar ligado e anunciando)
     while not central.is_connected:
@@ -122,9 +205,10 @@ async def main():
     light_matrix.write("-")
 
     while True:
-        # Aperta o objeto a cada loop (forca constante)
+        # Segurando o objeto: aperta a garra e mantem a altura no topo salvo
         if segurando_objeto:
-            motor.run(ABRIR_PORTA, -FECHAR_SEGURAR_VELOCIDADE)
+            apertar_objeto()
+            corrigir_para_topo()
 
         if sinal_recebido:
             sinal_recebido = False

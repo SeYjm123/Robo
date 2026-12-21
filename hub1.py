@@ -3,7 +3,8 @@
 #   Hub 2 desce e abre a garra -> responde GARRA_ABERTA
 #   Hub 1 anda ate o objeto -> manda FECHAR
 #   Hub 2 fecha e sobe a garra -> responde OBJETO
-#   Hub 1 volta a seguir a linha
+#   Hub 1 gira 180 graus e segue a linha de volta ate ver o verde de novo
+#   Depois desse verde, continua seguindo a linha normalmente
 from hub import port, light_matrix, light
 import runloop
 import motor_pair
@@ -17,9 +18,9 @@ from spikecomm import Peripheral
 # CONFIGURACAO
 # =========================
 motor_force = -300
-kp = 1.6
+kp = 1.4
 ki = 0.01
-kd = 0.1
+kd = 1.4
 
 # --- Deteccao de verde ---
 LIMITE_REFLEXAO_VERDE = 10   # reflexao minima (0-100) para aceitar o verde
@@ -35,6 +36,11 @@ LEITURAS_PERDIDA = 5            # leituras seguidas sem medir (-1) para aceitar 
 DEBUG_APROXIMACAO = True        # imprime a distancia durante a aproximacao (para calibrar)
 ESPERA_HUB2_MS = 20000          # tempo maximo esperando cada resposta do Hub 2
 
+# --- Giro de 180 graus apos pegar o objeto ---
+GRAUS_GIRO_180 = 360            # graus de cada roda para girar 180 (CALIBRAR!)
+VELOCIDADE_GIRO = 300           # use -300 para girar para o outro lado
+IGNORAR_VERDE_MS = 600          # depois do giro, ignora o verde por este tempo
+
 estado = "Seguidor_De_Linha"
 softlock = False
 erro_anterior = 0
@@ -42,6 +48,8 @@ integral = 0
 verde_enviado = False
 contagem_verde = 0
 tem_objeto = False
+procurando_verde = False   # True = voltando com o objeto, esperando ver o verde
+ignorar_verde = 0          # ms restantes em que o verde e ignorado
 
 # MOTORES
 motor_pair.pair(motor_pair.PAIR_1, port.B, port.A)
@@ -109,6 +117,10 @@ async def ir_ate_objeto():
     chegou = False
 
     while tempo < APROXIMACAO_TIMEOUT_MS:
+        # Parada remota tambem vale durante a aproximacao
+        if softlock:
+            break
+
         dist = distance_sensor.distance(port.D)
 
         if DEBUG_APROXIMACAO and tempo % 200 == 0:
@@ -163,15 +175,28 @@ async def pegar_objeto():
     print("FECHAR enviado, aguardando garra subir...")
     if bluetooth.wait_for("OBJETO", timeout=ESPERA_HUB2_MS) is None:
         print("Hub 2 nao confirmou, continuando mesmo assim")
-        return False
+        return True
 
     print("Objeto pego!")
     return True
 
 
+# Gira no proprio eixo (steering 100 = giro no lugar)
+async def girar_180():
+    motor_pair.stop(motor_pair.PAIR_1)
+    await motor_pair.move_for_degrees(
+        motor_pair.PAIR_1,
+        GRAUS_GIRO_180,
+        100,
+        velocity=VELOCIDADE_GIRO
+    )
+    motor_pair.stop(motor_pair.PAIR_1)
+
+
 # PROGRAMA PRINCIPAL
 async def main():
     global softlock, verde_enviado, integral, erro_anterior, tem_objeto
+    global procurando_verde, ignorar_verde, contagem_verde
 
     while True:
 
@@ -189,15 +214,29 @@ async def main():
             light_matrix.write("V")
             light.color(light.POWER, color.GREEN)
 
+            if procurando_verde:
+                # Voltando com o objeto: achou o verde, segue a linha depois dele
+                if ignorar_verde <= 0:
+                    procurando_verde = False
+                    integral = 0
+                    erro_anterior = 0
+                    print("Verde encontrado na volta, seguindo a linha")
+
             # Inicia a sequencia so se houver objeto perto e a garra estiver vazia
-            if objeto_perto and not verde_enviado and not tem_objeto:
+            elif objeto_perto and not verde_enviado and not tem_objeto:
                 verde_enviado = True
                 print("VERDE + OBJETO detectados!")
 
                 if bluetooth.is_connected:
                     tem_objeto = await pegar_objeto()
 
-                    # Zera o PID e volta direto a seguir a linha
+                    if tem_objeto:
+                        await girar_180()
+                        procurando_verde = True
+                        ignorar_verde = IGNORAR_VERDE_MS
+                        contagem_verde = 0
+
+                    # Zera o PID e volta a seguir a linha
                     integral = 0
                     erro_anterior = 0
                 else:
@@ -206,6 +245,9 @@ async def main():
             verde_enviado = False
             light_matrix.write("-")
             light.color(light.POWER, color.WHITE)
+
+        if ignorar_verde > 0:
+            ignorar_verde -= 20
 
         # PARADA REMOTA
         if softlock:
