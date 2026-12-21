@@ -1,10 +1,12 @@
 # HUB 2 - Garra
 # Botao ESQUERDO inicia (do zero) | Botao DIREITO para
 # Ao iniciar: sobe a garra ate o batente (sem peso) e SALVA essa posicao como TOPO (0).
-# SINAL_VERDE -> desce a garra, abre (motor A) e responde GARRA_ABERTA
-# FECHAR      -> fecha a garra, sobe ate a posicao TOPO e responde OBJETO
-# Segurando o objeto: aperta ate o motor A parar de se mexer, ai solta (nao forca).
-#   Se a garra abrir um pouco, fecha de volta.
+# SINAL_VERDE    -> ABRE a garra (motor A), depois DESCE, e responde GARRA_ABERTA
+# FECHAR         -> fecha a garra, sobe ate a posicao TOPO e responde OBJETO
+# SINAL_VERMELHO -> desce, solta (abre), sobe, fecha e responde SOLTOU
+# Segurando o objeto: aperta ate o motor A parar de se mexer, SALVA esse angulo e
+#   TRAVA o motor nele (HOLD). Ele so destrava quando for entregar o objeto (SINAL_VERMELHO).
+#   Se a garra abrir um pouco mesmo travada, aperta de novo e trava no novo angulo.
 from hub import port, light_matrix, light, button
 import runloop
 import motor
@@ -21,7 +23,7 @@ GARRA_VELOCIDADE = 150            # graus/s para DESCER. Positivo = descer; use 
 GARRA_TEMPO_MS = 1000             # tempo DESCENDO, em milissegundos
 
 # Calibracao inicial (sobe ate o batente, sem peso)
-CALIBRAR_VELOCIDADE = 300         # graus/s subindo ate travar
+CALIBRAR_VELOCIDADE = 150         # graus/s subindo ate travar
 CALIBRAR_TIMEOUT_MS = 5000        # tempo maximo da calibracao
 CALIBRAR_PARADO_MS = 400          # tempo sem se mexer para considerar que chegou no batente
 CALIBRAR_MOVIMENTO_MIN = 3        # graus por leitura abaixo disso = "parado"
@@ -29,36 +31,37 @@ CALIBRAR_MOVIMENTO_MIN = 3        # graus por leitura abaixo disso = "parado"
 # Subida e manutencao no topo (controle por posicao)
 TOPO = 0                          # posicao salva do topo (definida na calibracao)
 TOPO_TOLERANCIA = 8               # graus: dentro disso do topo = chegou
-SUBIR_VELOCIDADE_MAX = 500        # graus/s maxima subindo
+SUBIR_VELOCIDADE_MAX = 400        # graus/s maxima subindo
 SUBIR_VELOCIDADE_MIN = 80         # graus/s minima (para nao travar perto do topo)
-SUBIR_GANHO = 80                   # velocidade = erro * ganho (limitada entre min e max)
-SUBIR_ACELERACAO = 5000           # graus/s2. Alto de proposito: como motor.run e reenviado a cada
+SUBIR_GANHO = 12                   # velocidade = erro * ganho (limitada entre min e max)
+SUBIR_ACELERACAO = 500           # graus/s2. Alto de proposito: como motor.run e reenviado a cada
                                   # 50 ms com velocidade diferente, a rampa padrao (1000) reinicia
                                   # toda vez e a garra so anda ~1 grau por vez
 SUBIR_TIMEOUT_MS = 4000           # tempo maximo subindo ate o topo
 
 # Motor que abre/fecha a garra
 ABRIR_PORTA = port.A
-ABRIR_VELOCIDADE = 150            # graus/s. Positivo = abrir; use -150 para inverter
+ABRIR_VELOCIDADE = 300            # graus/s. Positivo = abrir; use -150 para inverter
 ABRIR_TEMPO_MS = 300              # tempo abrindo
 FECHAR_TEMPO_MS = 500             # tempo fechando
-FECHAR_SEGURAR_VELOCIDADE = 20    # forca constante apertando o objeto
+FECHAR_SEGURAR_VELOCIDADE = 30    # forca constante apertando o objeto
 
 # Vigia da garra (depois de pegar o objeto)
 APERTO_JANELA_MS = 300            # janela de tempo para decidir se o motor parou
-APERTO_MOVIMENTO_MIN = 2          # graus: andou menos que isso na janela = parado -> solta
-ABERTURA_TOLERANCIA = 8           # graus: abriu mais que isso desde que parou -> fecha de volta
+APERTO_MOVIMENTO_MIN = 2          # graus: andou menos que isso na janela = parado -> trava
+ABERTURA_TOLERANCIA = 8           # graus: abriu mais que isso desde que travou -> aperta de novo
 
 ESPERA_HUB1_MS = 30000            # tempo maximo esperando o Hub 1 mandar FECHAR
 
 rodando = False
 segurando_objeto = False
 sinal_recebido = False
-mensagens = []   # mensagens recebidas do Hub 1 (alem do SINAL_VERDE)
+sinal_vermelho = False
+mensagens = []   # mensagens recebidas do Hub 1 (alem do SINAL_VERDE e SINAL_VERMELHO)
 
 # Estado do vigia da garra
-aperto_ativo = False    # True = motor A esta forcando para fechar
-pos_fechada = 0         # posicao do motor A quando a garra parou de fechar
+aperto_ativo = False    # True = motor A esta forcando para fechar (antes de travar)
+pos_fechada = 0         # angulo SALVO do motor A quando a garra parou de fechar (onde ele trava)
 pos_janela = 0          # posicao no comeco da janela atual
 tempo_janela = 0        # ms acumulados na janela atual
 
@@ -67,10 +70,12 @@ central = Central("HubA", verbose=True)
 
 
 def receber(msg):
-    global sinal_recebido
+    global sinal_recebido, sinal_vermelho
     print("Hub 2 recebeu:", msg)
     if msg == "SINAL_VERDE":
         sinal_recebido = True
+    elif msg == "SINAL_VERMELHO":
+        sinal_vermelho = True
     else:
         mensagens.append(msg)
 
@@ -80,10 +85,11 @@ central.listen(receber)
 
 # Volta todas as variaveis ao estado de quando o programa comecou
 def resetar():
-    global segurando_objeto, sinal_recebido
+    global segurando_objeto, sinal_recebido, sinal_vermelho
     global aperto_ativo, pos_fechada, pos_janela, tempo_janela
     segurando_objeto = False
     sinal_recebido = False
+    sinal_vermelho = False
     aperto_ativo = False
     pos_fechada = 0
     pos_janela = 0
@@ -146,8 +152,9 @@ def iniciar_aperto():
 
 
 # Vigia da garra. Chamada a cada 50 ms enquanto segura o objeto.
-#  - apertando: forca devagar ate o motor A ficar parado na janela, ai solta
-#  - solta: so observa; se abrir mais que a tolerancia, volta a apertar
+#  - apertando: forca devagar ate o motor A ficar parado na janela, ai SALVA o angulo
+#    e TRAVA o motor nele (HOLD)
+#  - travado: so observa; se abrir mais que a tolerancia, aperta de novo e trava de novo
 def apertar_objeto():
     global aperto_ativo, pos_fechada, pos_janela, tempo_janela
 
@@ -161,17 +168,18 @@ def apertar_objeto():
         tempo_janela += 50
         if tempo_janela >= APERTO_JANELA_MS:
             if abs(pos - pos_janela) < APERTO_MOVIMENTO_MIN:
-                # parou: nao forca mais
+                # parou: salva o angulo e TRAVA o motor nele
                 aperto_ativo = False
                 pos_fechada = pos
-                motor.stop(ABRIR_PORTA)
-                print("Garra estabilizada em", pos, "| solta, so vigiando")
+                motor.stop(ABRIR_PORTA, stop=motor.HOLD)
+                print("Garra travada (HOLD) no angulo", pos)
             else:
                 pos_janela = pos
                 tempo_janela = 0
     else:
+        # ja esta travado em pos_fechada; so confere se nao abriu
         if abs(pos - pos_fechada) > ABERTURA_TOLERANCIA:
-            print("Garra abriu (", pos_fechada, "->", pos, ") | fechando de volta")
+            print("Garra abriu (", pos_fechada, "->", pos, ") | apertando de novo")
             iniciar_aperto()
 
 
@@ -255,6 +263,7 @@ async def subir_garra():
 
 
 async def abrir_garra():
+    # motor.run ja destrava o HOLD do motor A e abre
     motor.run(ABRIR_PORTA, ABRIR_VELOCIDADE)
     await esperar_ms(ABRIR_TEMPO_MS)
     motor.stop(ABRIR_PORTA)
@@ -265,8 +274,15 @@ async def fechar_garra():
     await esperar_ms(FECHAR_TEMPO_MS)
     if parou():
         return
-    # continua apertando devagar; o vigia decide quando soltar
+    # continua apertando devagar; o vigia decide quando salvar o angulo e travar
     iniciar_aperto()
+
+
+# Fecha a garra vazia (sem ativar o vigia de aperto)
+async def fechar_garra_vazia():
+    motor.run(ABRIR_PORTA, -ABRIR_VELOCIDADE)
+    await esperar_ms(FECHAR_TEMPO_MS)
+    motor.stop(ABRIR_PORTA)
 
 
 async def pegar_objeto():
@@ -277,11 +293,11 @@ async def pegar_objeto():
     light_matrix.write("V")
     light.color(light.POWER, color.GREEN)
 
-    # 1) Desce e abre a garra
-    await descer_garra()
+    # 1) ABRE a garra primeiro e so depois DESCE
+    await abrir_garra()
     if parou():
         return
-    await abrir_garra()
+    await descer_garra()
     if parou():
         return
     central.send("GARRA_ABERTA")
@@ -295,7 +311,7 @@ async def pegar_objeto():
         await subir_garra()
         return
 
-    # 3) Fecha, sobe ate o topo salvo e avisa que acabou
+    # 3) Fecha, trava no angulo, sobe ate o topo salvo e avisa que acabou
     await fechar_garra()
     if parou():
         return
@@ -310,9 +326,47 @@ async def pegar_objeto():
     light.color(light.POWER, color.WHITE)
 
 
+async def soltar_objeto():
+    global segurando_objeto, aperto_ativo
+
+    # Desliga o vigia e DESTRAVA o motor A (so aqui, na entrega)
+    segurando_objeto = False
+    aperto_ativo = False
+    motor.stop(ABRIR_PORTA)
+    print("Garra destravada para entregar")
+    light_matrix.write("R")
+    light.color(light.POWER, color.RED)
+
+    # 1) Desce
+    await descer_garra()
+    if parou():
+        return
+
+    # 2) Solta (abre)
+    await abrir_garra()
+    if parou():
+        return
+
+    # 3) Levanta ate o topo salvo
+    await subir_garra()
+    if parou():
+        return
+
+    # 4) Fecha
+    await fechar_garra_vazia()
+    if parou():
+        return
+
+    central.send("SOLTOU")
+    print("SOLTOU enviado")
+
+    light_matrix.write("-")
+    light.color(light.POWER, color.WHITE)
+
+
 # Um ciclo completo: roda ate apertar o botao direito
 async def rodar():
-    global sinal_recebido
+    global sinal_recebido, sinal_vermelho
 
     light_matrix.write("...")
     light.color(light.POWER, color.YELLOW)
@@ -344,6 +398,12 @@ async def rodar():
         if sinal_recebido:
             sinal_recebido = False
             await pegar_objeto()
+            if parou():
+                break
+
+        if sinal_vermelho:
+            sinal_vermelho = False
+            await soltar_objeto()
             if parou():
                 break
 
